@@ -1,0 +1,4 @@
+{
+    "listen": "8081",
+    "target": "http://localhost:11434"
+}

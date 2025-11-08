@@ -1,0 +1,230 @@
+package main
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"io/ioutil"
+	"log"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"time"
+
+)
+
+
+func main() {
+	target := "http://localhost:11434" // 目标后端
+	targetURL, err := url.Parse(target)
+	if err != nil {
+		log.Fatalf("目标地址解析失败: %v", err)
+	}
+
+	proxy := httputil.NewSingleHostReverseProxy(targetURL)
+
+	// 自定义错误处理，比如后端挂了
+	originalDirector := proxy.Director
+	proxy.Director = func(r *http.Request) {
+		originalDirector(r)
+		if r.Header.Get("X-Request-ID") == "" {
+			r.Header.Set("X-Request-ID", generateUUID())
+		}
+	}
+
+	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		requestID := r.Header.Get("X-Request-ID")
+		log.Printf("[RequestID: %s] 代理出错: %v", requestID, err)
+		http.Error(w, "反向代理服务器暂时不可用，请稍后再试。", http.StatusBadGateway)
+	}
+
+	mux := http.NewServeMux()
+
+	// 反向代理主路由
+	mux.Handle("/", loggingMiddleware(proxy))
+
+	// 简单健康检查接口
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("ok"))
+	})
+
+	server := &http.Server{
+		Addr:         ":8081",
+		Handler:      mux,
+		ReadTimeout:  10 * time.Second,
+		WriteTimeout: 10 * time.Second,
+		IdleTimeout:  30 * time.Second,
+	}
+
+	log.Println("代理服务器已启动，监听 :8081")
+	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("服务器启动失败: %v", err)
+	}
+}
+
+
+
+// 生成标准UUID
+func generateUUID() string {
+	b := make([]byte, 16)
+	_, err := rand.Read(b)
+	if err != nil {
+		return ""
+	}
+	// 版本和变体调整
+	b[6] = (b[6] & 0x0f) | 0x40 // Version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // Variant is 10
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+
+// // 日志中间件，打印请求信息
+// func loggingMiddleware(next http.Handler) http.Handler {
+// 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// 		requestID := r.Header.Get("X-Request-ID")
+// 		if requestID == "" {
+// 			requestID = generateUUID()
+// 			r.Header.Set("X-Request-ID", requestID)
+// 		}
+// 		start := time.Now()
+// 		log.Printf("[RequestID: %s] %s %s from %s", requestID, r.Method, r.URL.Path, r.RemoteAddr)
+// 		// 美化Header打印
+// 		headerJSON, err := json.MarshalIndent(r.Header, "", "  ")
+// 		if err != nil {
+// 			log.Printf("[RequestID: %s] 解析Header失败: %v", requestID, err)
+// 		} else {
+// 			log.Printf("[RequestID: %s] Headers: %s", requestID, string(headerJSON))
+// 		}
+
+// 		// 打印请求Body
+// 		if r.Method == "POST" || r.Method == "PUT" || r.Method == "PATCH" {
+// 			bodyBytes, err := ioutil.ReadAll(r.Body)
+// 			if err != nil {
+// 				log.Printf("[RequestID: %s] 读取请求Body失败: %v", requestID, err)
+// 			}
+// 			r.Body = ioutil.NopCloser(bytes.NewBuffer(bodyBytes))
+// 			log.Printf("[RequestID: %s] Request Body: %s", requestID, string(bodyBytes))
+// 		}
+// 		next.ServeHTTP(w, r)
+// 		// 打印响应信息
+// 		log.Printf("[RequestID: %s] Response Status: %s", requestID, w.Status())
+// 		headerJSON, err = json.MarshalIndent(w.Header(), "", "  ")
+// 		if err != nil {
+// 			log.Printf("[RequestID: %s] 解析响应Header失败: %v", requestID, err)
+// 		} else {
+// 			log.Printf("[RequestID: %s] Response Headers: %s", requestID, string(headerJSON))
+// 		}
+// 		bodyBytes, err := ioutil.ReadAll(w.Body)
+// 		if err != nil {
+// 			log.Printf("[RequestID: %s] 读取响应Body失败: %v", requestID, err)
+// 		}
+// 		w.Body = ioutil.NopCloser(bytes.NewBuffer(bodyBytes))
+// 		log.Printf("[RequestID: %s] Response Body: %s", requestID, string(bodyBytes))
+// 		duration := time.Since(start)
+// 		log.Printf("[RequestID: %s] Completed in %v", requestID, duration)
+// 	})
+// }
+
+
+type responseRecorder struct {
+	http.ResponseWriter
+	statusCode int
+	body       *bytes.Buffer
+}
+
+func newResponseRecorder(w http.ResponseWriter) *responseRecorder {
+	return &responseRecorder{
+		ResponseWriter: w,
+		statusCode:     http.StatusOK,
+		body:           bytes.NewBuffer(nil),
+	}
+}
+
+func (rr *responseRecorder) WriteHeader(code int) {
+	rr.statusCode = code
+	rr.ResponseWriter.WriteHeader(code)
+}
+
+func (rr *responseRecorder) Write(b []byte) (int, error) {
+	rr.body.Write(b)
+	return rr.ResponseWriter.Write(b)
+}
+
+// 判断 Content-Type 是否是 JSON
+func isJSONContentType(header http.Header) bool {
+	contentType := header.Get("Content-Type")
+	return contentType == "application/json" || contentType == "application/json; charset=utf-8"
+}
+
+// 尝试美化打印JSON内容
+func formatJSON(data []byte) string {
+	var out bytes.Buffer
+	err := json.Indent(&out, data, "", "  ")
+	if err != nil {
+		// 不是合法JSON就返回原始字符串
+		return string(data)
+	}
+	return out.String()
+}
+
+func loggingMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestID := r.Header.Get("X-Request-ID")
+		if requestID == "" {
+			requestID = generateUUID()
+			r.Header.Set("X-Request-ID", requestID)
+		}
+		start := time.Now()
+
+		log.Printf("[RequestID: %s] %s %s from %s", requestID, r.Method, r.URL.Path, r.RemoteAddr)
+
+		// 打印请求Header
+		headerJSON, err := json.MarshalIndent(r.Header, "", "  ")
+		if err != nil {
+			log.Printf("[RequestID: %s] 解析Header失败: %v", requestID, err)
+		} else {
+			log.Printf("[RequestID: %s] Headers: %s", requestID, string(headerJSON))
+		}
+
+		// 打印请求Body
+		if r.Method == "POST" || r.Method == "PUT" || r.Method == "PATCH" {
+			bodyBytes, err := ioutil.ReadAll(r.Body)
+			if err != nil {
+				log.Printf("[RequestID: %s] 读取请求Body失败: %v", requestID, err)
+			}
+			r.Body = ioutil.NopCloser(bytes.NewBuffer(bodyBytes))
+
+			if isJSONContentType(r.Header) {
+				log.Printf("[RequestID: %s] Request Body(JSON):\n%s", requestID, formatJSON(bodyBytes))
+			} else {
+				log.Printf("[RequestID: %s] Request Body:\n%s", requestID, string(bodyBytes))
+			}
+		}
+
+		// 包装ResponseWriter
+		recorder := newResponseRecorder(w)
+		next.ServeHTTP(recorder, r)
+
+		// 打印响应状态码
+		log.Printf("[RequestID: %s] Response Status: %d", requestID, recorder.statusCode)
+
+		// 打印响应Header
+		respHeaderJSON, err := json.MarshalIndent(recorder.Header(), "", "  ")
+		if err != nil {
+			log.Printf("[RequestID: %s] 解析响应Header失败: %v", requestID, err)
+		} else {
+			log.Printf("[RequestID: %s] Response Headers: %s", requestID, string(respHeaderJSON))
+		}
+
+		// 打印响应Body
+		if isJSONContentType(recorder.Header()) {
+			log.Printf("[RequestID: %s] Response Body(JSON):\n%s", requestID, formatJSON(recorder.body.Bytes()))
+		} else {
+			log.Printf("[RequestID: %s] Response Body:\n%s", requestID, recorder.body.String())
+		}
+
+		duration := time.Since(start)
+		log.Printf("[RequestID: %s] Completed in %v", requestID, duration)
+	})
+}
