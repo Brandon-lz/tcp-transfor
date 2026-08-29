@@ -30,10 +30,13 @@ type ConfigDF struct {
 		Name string `json:"name"`
 	} `json:"client"`
 	Map []struct {
-		LocalHost string `json:"local-host"`
-		LocalPort  int `json:"local-port"`
-		ServerPort int `json:"server-port"`
+		LocalHost  string `json:"local-host"`
+		LocalPort  int    `json:"local-port"`
+		ServerPort int    `json:"server-port"`
 	} `json:"map"`
+	Performance struct {
+		DebugLogging bool `json:"debug_logging"` // Enable debug logging (default: false for production)
+	} `json:"performance"`
 }
 
 func LoadConfig() error {

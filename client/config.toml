@@ -1,16 +1,16 @@
 [server]
 #host = "192.168.70.174:38080"
-host = "127.0.0.1:38080"
+# host = "127.0.0.1:38080"
+host = "43.136.233.75:38100"
 
 [client]
-name = "ubuntu223"            # 全局唯一的客户端名称
+name = "pc-home"            # 全局唯一的客户端名称
 
 [[map]]
 #local-host = "192.168.2.61"
-local-port = 9090
-server-port = 9091
+local-port = 8501
+server-port = 38501
 
-[[map]]
-local-port = 22
-server-port = 30022
 
+[performance]
+debug_logging = false  # Set to true to enable debug logging (impacts performance)

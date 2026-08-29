@@ -9,12 +9,12 @@ import (
 
 	"github.com/Brandon-lz/tcp-transfor/client/config"
 	translocaltcp "github.com/Brandon-lz/tcp-transfor/client/trans_local_tcp"
+	"github.com/Brandon-lz/tcp-transfor/common"
 	"github.com/Brandon-lz/tcp-transfor/utils"
 
 	"net/http"
 	_ "net/http/pprof"
 )
-
 
 func main() {
 	go func() {
@@ -27,6 +27,11 @@ func main() {
 
 	config.LoadConfig()
 	fmt.Println("config loaded")
+
+	// Set debug logging from config
+	common.SetDebugLogging(config.Config.Performance.DebugLogging)
+	log.Printf("Debug logging enabled: %v", config.Config.Performance.DebugLogging)
+
 	utils.AESInit()
 	for {
 		translocaltcp.CommunicateToServer() // block, until fail

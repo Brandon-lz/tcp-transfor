@@ -1,3 +1,6 @@
 port = 38080
 
 timeout = 60    # 单次连接超时时间 s
+
+# Performance settings
+debug_logging = false  # Set to true to enable debug logging (impacts performance)

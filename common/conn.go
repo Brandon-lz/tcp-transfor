@@ -12,10 +12,13 @@ type ConnLocked struct {
 }
 
 func NewConnLocked(conn *net.TCPConn) *ConnLocked {
+	// Apply TCP optimizations
+	OptimizeTCPConn(conn)
+
 	return &ConnLocked{
 		TCPConn: conn,
-		rlock: new(sync.Mutex),
-		wlock: new(sync.Mutex),
+		rlock:   new(sync.Mutex),
+		wlock:   new(sync.Mutex),
 	}
 }
 
@@ -30,7 +33,6 @@ func (c *ConnLocked) Write(b []byte) (n int, err error) {
 	defer c.wlock.Unlock()
 	return c.TCPConn.Write(b)
 }
-
 
 func CheckConnIsClosed(c net.Conn) bool {
 	_, err := c.Write([]byte{})
