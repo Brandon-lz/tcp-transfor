@@ -1,6 +1,7 @@
 package toclient
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -283,14 +284,22 @@ func ListenClientConn() {
 	defer serverListener.Close()
 	log.Println("Server is listening on port: ", config.Config.Port)
 
+	var backoff time.Duration
 	for {
 		conn, err := serverListener.AcceptTCP() // 新的客户端主连接或子连接
 		if err != nil {
 			if isClosedErr(err) {
+				log.Printf("main listener closed: %v", err)
 				return
 			}
+			// 非关闭错误（如 FD 耗尽 EMFILE）不能裸 continue：Accept 会立刻再次失败，
+			// 空转会把核跑满。指数退避重试（5ms 起，封顶 1s）。
+			backoff = nextAcceptBackoff(backoff)
+			log.Printf("main listener accept error: %v, retry in %s", err, backoff)
+			time.Sleep(backoff)
 			continue
 		}
+		backoff = 0
 		log.Printf("New client conn from %s", conn.RemoteAddr())
 		go dealCmdFromClient(conn)
 	}
@@ -344,9 +353,26 @@ func CheckClientAlive() {
 	}
 }
 
-// isClosedErr 判断是否是 listener 已关闭
+// isClosedErr 判断是否是 listener 已关闭。
+// 不能用 err.Error() == "use of closed network connection" 比较：AcceptTCP 返回的是
+// *net.OpError，其 Error() 带上了操作和地址前缀，形如
+// "accept tcp 0.0.0.0:8080: use of closed network connection"，
+// 字符串永远不相等，导致 listener 关闭后 accept 循环继续空转（每次失败还会
+// 分配一个 OpError），每条断开的隧道漏一个吃满一个核的死循环。
 func isClosedErr(err error) bool {
-	return err != nil && err.Error() == "use of closed network connection"
+	return errors.Is(err, net.ErrClosed)
+}
+
+// nextAcceptBackoff 指数退避 5ms→10ms→…→1s，避免持续 accept 失败时空转烧 CPU
+func nextAcceptBackoff(cur time.Duration) time.Duration {
+	if cur <= 0 {
+		return 5 * time.Millisecond
+	}
+	cur *= 2
+	if cur > time.Second {
+		return time.Second
+	}
+	return cur
 }
 
 func dealCmdFromClient(clientConn net.Conn) {
@@ -465,7 +491,10 @@ func newListenerOnClientMapPort(ccm *clientConnManager, listenPort int, clientLo
 	// 订阅客户端退出信号，退出时取消订阅并关闭 listener
 	suber, cancel := quitAgent.Subscribe(ccm.quitTopic)
 	go func() {
-		<-suber.Msg
+		select {
+		case <-suber.Msg:
+		case <-ccm.done: // 兜底：主连接已判死，即使广播没到也要释放 listener
+		}
 		cancel(quitAgent, suber)
 		log.Printf("listener on %s:%d quit", ccm.ClientName, listenPort)
 		listener.Close()
@@ -475,14 +504,28 @@ func newListenerOnClientMapPort(ccm *clientConnManager, listenPort int, clientLo
 	go func() {
 		defer utils.RecoverAndLog()
 		defer listener.Close()
+
+		var backoff time.Duration
 		for {
 			userConn, err := listener.AcceptTCP() // 新的用户连接
 			if err != nil {
 				if isClosedErr(err) { // listener 已关闭，退出
+					log.Printf("[listener] %s:%d accept loop exit: %v", ccm.ClientName, listenPort, err)
 					return
 				}
+				select {
+				case <-ccm.done: // 客户端已断开，listener 正在关闭，直接退出
+					return
+				default:
+				}
+				// 其他错误（FD 耗尽、瞬时错误）必须退避，否则 close 之后/资源不足时
+				// 这里会变成每轮分配一个 OpError 的死循环
+				backoff = nextAcceptBackoff(backoff)
+				log.Printf("[listener] %s:%d accept error: %v, retry in %s", ccm.ClientName, listenPort, err, backoff)
+				time.Sleep(backoff)
 				continue
 			}
+			backoff = 0
 
 			// 直接用 *net.TCPConn：转发路径上每条连接只有一个读 goroutine 和一个写 goroutine，
 			// 主连接上的命令读写由 ccm.ckmu 串行化，包装加锁只会平白多两次 mutex 开销
