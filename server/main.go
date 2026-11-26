@@ -29,6 +29,10 @@ func main() {
 		switch os.Args[1] {
 		case "clients", "list", "ls":
 			os.Exit(runClientsCmd(os.Args[2:]))
+		case "kick":
+			os.Exit(runKickCmd(os.Args[2:]))
+		case "unban":
+			os.Exit(runUnbanCmd(os.Args[2:]))
 		}
 	}
 

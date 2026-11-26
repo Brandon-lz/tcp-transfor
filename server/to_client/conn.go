@@ -102,6 +102,20 @@ func (cm *clientConnManager) markClosed() bool {
 	close(cm.done) // 唤醒等子连接就绪、等 pong 的 goroutine
 	cm.ClientConn.Close()
 
+	// 一并关掉这条会话名下的所有子连接：主连接已经没了，这些子连接不可能再
+	// 被任何人驱动（转发配对的那一半也一起消失），留着只占 FD 和内核缓冲区。
+	// 踢人下线也必须走这里，否则用户已建立的转发会话会继续活着。
+	cm.subMu.Lock()
+	subs := make([]net.Conn, 0, len(cm.ClientSubConnWithId))
+	for id, sub := range cm.ClientSubConnWithId {
+		subs = append(subs, sub)
+		delete(cm.ClientSubConnWithId, id)
+	}
+	cm.subMu.Unlock()
+	for _, sub := range subs {
+		sub.Close()
+	}
+
 	// 唤醒正在等 new-conn-request 应答的请求者，避免它们空等一整个超时
 	cm.ackMu.Lock()
 	for id, ch := range cm.acks {
@@ -300,7 +314,6 @@ func ListenClientConn() {
 			continue
 		}
 		backoff = 0
-		log.Printf("New client conn from %s", conn.RemoteAddr())
 		go dealCmdFromClient(conn)
 	}
 }
@@ -377,23 +390,47 @@ func nextAcceptBackoff(cur time.Duration) time.Duration {
 
 func dealCmdFromClient(clientConn net.Conn) {
 	defer utils.RecoverAndLog()
-	log.Println("wait for hello message from client")
+
+	// 这条连接默认由本函数负责关：任何提前 return 的路径（hello 非法、被黑名单
+	// 拒绝、握手失败）都必须把 fd 关掉。被拒绝的客户端每 2 秒重连一次，
+	// 漏关就是稳定泄漏 FD。交接成功的路径（主连接交给 readLoop、子连接交给 ccm）
+	// 才把 handedOff 置为 true。
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			_ = clientConn.Close()
+		}
+	}()
 
 	lr := common.NewLineReader(clientConn)
 
 	hellodata, err := lr.ReadOne()
 	if err != nil {
-		log.Printf("Failed to read hello message from client: %v", err)
+		log.Printf("Failed to read hello message from %s: %v", clientConn.RemoteAddr(), err)
 		return
 	}
 
-	log.Println("receive hello message from client", string(hellodata))
 	hello := common.HelloMessage{}
 	_, err = utils.DeSerializeData(hellodata, &hello)
 	if err != nil {
-		log.Printf("Failed to deserialize hello message from client: %v", err)
+		log.Printf("Failed to deserialize hello message from %s: %v", clientConn.RemoteAddr(), err)
 		return
 	}
+	// 被踢下线的客户端在 unban 之前一律拒绝。放在打日志和注册之前：被拒的客户端
+	// 每 2 秒重连一次，常规日志一律不打（只留节流后的 [ban] 一行），否则日志被刷爆。
+	if banned, until := IsBanned(hello.Client.Name); banned {
+		msg := "client is banned by server admin"
+		if until.IsZero() {
+			msg += " (permanent ban)"
+		} else {
+			msg += fmt.Sprintf(" until %s", until.Format(time.RFC3339))
+		}
+		_ = common.SendCmd(clientConn, utils.SerilizeData(common.HelloRecv{Code: 403, Msg: msg}))
+		logBanReject(hello.Client.Name, clientConn.RemoteAddr().String(), until)
+		return
+	}
+	log.Println("receive hello message from client", string(hellodata))
+	log.Printf("New client conn from %s (type=%s name=%s)", clientConn.RemoteAddr(), hello.Type, hello.Client.Name)
 	switch hello.Type {
 	case "main":
 		if err := AddNewClient(&Client{Name: hello.Client.Name, Conn: clientConn, Map: hello.Map}); err != nil {
@@ -440,6 +477,16 @@ func dealCmdFromClient(clientConn net.Conn) {
 		CCMList[hello.Client.Name] = ccm
 		ccmMu.Unlock()
 
+		// 封禁检查与注册之间有窗口：hello 通过检查之后才被 kick 的客户端
+		// 不会被 KickClient 找到（那时还不在 CCMList 里），这里补一刀。
+		if banned, _ := IsBanned(hello.Client.Name); banned {
+			log.Printf("[ban] client %s was banned during handshake, drop it", hello.Client.Name)
+			ccm.cleanup("banned during handshake")
+			handedOff = true
+			return
+		}
+
+		handedOff = true
 		// 主连接的读取统一交给 readLoop：pong 与 new-conn-request 应答都由它分派
 		go ccm.readLoop()
 	case "sub":
@@ -456,6 +503,7 @@ func dealCmdFromClient(clientConn net.Conn) {
 
 		if ccm, ok := getCCMByName(hello.Client.Name); ok {
 			if ccm.registerSub(hello.ConnId, clientConn) {
+				handedOff = true // 子连接交给 ccm，由 delSubConn/cleanup 负责关
 				utils.PrintDataAsJson(fmt.Sprintf("client %s sub conn ready id:%d", hello.Client.Name, hello.ConnId))
 				// 通过主连接通知客户端：子连接已就绪，可以开始转发
 				// （主连接与心跳共享 ckmu 锁，保证命令收发互斥）
