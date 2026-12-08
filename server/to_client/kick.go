@@ -53,7 +53,7 @@ func KickClient(name string, soft bool, dur time.Duration) KickResult {
 	ccm.ckmu.Lock()
 	if !ccm.closed {
 		msg := utils.SerilizeData(common.ServerCmd{Type: "kick", Data: "kicked by server admin"})
-		if err := common.SendCmd(ccm.ClientConn, msg); err != nil {
+		if err := ccm.sendOnMainConn(msg); err != nil {
 			log.Printf("[kick] %s: send kick cmd failed: %v", name, err)
 		}
 	}

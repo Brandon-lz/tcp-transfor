@@ -25,9 +25,20 @@ var (
 	ccmSeqCounter  atomic.Uint64
 )
 
+var (
+	// pingInterval 心跳间隔：客户端主连接的 30s 读空闲超时依赖它持续有数据
+	pingInterval = 2 * time.Second
+	// pongTimeout 多久没收到 pong 判死（放宽：客户端偶发卡顿不应直接判死整条隧道）
+	pongTimeout = 15 * time.Second
+
+	// mainWriteTimeout 主连接的写上限。客户端已被静默丢弃时（NAT 过期、黑洞），
+	// 裸写会一直堵在内核发送队列；而 ckmu 是心跳、子连接就绪、踢人共用的锁，
+	// 卡住一次写就会让心跳停在那一步。ping 只有十几字节，3s 足够宽松。
+	// 做成变量是为了测试能改小。
+	mainWriteTimeout = 3 * time.Second
+)
+
 const (
-	pingInterval   = 2 * time.Second  // 心跳间隔
-	pongTimeout    = 15 * time.Second // 等 pong 超时（放宽：客户端偶发卡顿不应直接判死整条隧道）
 	ackTimeout     = 20 * time.Second // 等 new-conn-request 应答超时（客户端可能要先拨本地端口）
 	subConnTimeout = 20 * time.Second // 等客户端子连接就绪超时
 )
@@ -60,8 +71,8 @@ type clientConnManager struct {
 	closed bool
 	done   chan struct{} // 首次关闭时关闭，唤醒所有等待者
 
-	pongWait chan struct{}                        // 心跳 pong 通知（容量 1，只有心跳 goroutine 消费）
-	ackMu    sync.Mutex                           // 保护 acks
+	lastPong atomic.Int64                       // 最后一次收到 pong 的 unix 纳秒时间戳（心跳据此判活）
+	ackMu    sync.Mutex                         // 保护 acks
 	acks     map[int]chan common.ResponseToServer // connId -> new-conn-request 应答等待者
 
 	subMu               sync.Mutex            // 保护子连接表和就绪等待者
@@ -81,12 +92,24 @@ func NewclientConnManager(clientConn net.Conn, clientName string, lr *common.Lin
 		ClientSubConnWithId: make(map[int]net.Conn),
 		subWaiters:          make(map[int]chan net.Conn),
 		acks:                make(map[int]chan common.ResponseToServer),
-		pongWait:            make(chan struct{}, 1),
 		done:                make(chan struct{}),
 	}
 	ccm.ckmu = &sync.Mutex{}
+	ccm.lastPong.Store(time.Now().UnixNano()) // 握手成功时刻算作第一次"活着"
 	ccm.quitTopic = fmt.Sprintf("%s#%d", clientName, ccmSeqCounter.Add(1))
 	return ccm
+}
+
+// isClosed 会话是否已关闭
+func (cm *clientConnManager) isClosed() bool {
+	cm.ckmu.Lock()
+	defer cm.ckmu.Unlock()
+	return cm.closed
+}
+
+// lastPongTime 最后一次收到 pong 的时间
+func (cm *clientConnManager) lastPongTime() time.Time {
+	return time.Unix(0, cm.lastPong.Load())
 }
 
 // markClosed 标记关闭并唤醒所有等待者（幂等，返回是否首次关闭）
@@ -128,6 +151,16 @@ func (cm *clientConnManager) markClosed() bool {
 	return true
 }
 
+// sendOnMainConn 在主连接上写一条命令，带写超时。调用方需持有 ckmu。
+func (cm *clientConnManager) sendOnMainConn(b []byte) error {
+	if err := cm.ClientConn.SetWriteDeadline(time.Now().Add(mainWriteTimeout)); err != nil {
+		return err
+	}
+	err := common.SendCmd(cm.ClientConn, b)
+	_ = cm.ClientConn.SetWriteDeadline(time.Time{})
+	return err
+}
+
 // cleanup 客户端确认失联后的统一清理：通知 listener 退出、摘掉 client 与 ccm（只执行一次）
 func (cm *clientConnManager) cleanup(reason string) {
 	if !cm.markClosed() {
@@ -166,19 +199,9 @@ func (cm *clientConnManager) readLoop() {
 	}
 }
 
-// drainPong 发新 ping 前清掉可能残留的旧 pong，避免把上一轮的应答当成这一轮的
-func (cm *clientConnManager) drainPong() {
-	select {
-	case <-cm.pongWait:
-	default:
-	}
-}
-
+// notifyPong 记录一次 pong 的时间，心跳据此判活（不需要唤醒任何等待者）
 func (cm *clientConnManager) notifyPong() {
-	select {
-	case cm.pongWait <- struct{}{}:
-	default: // 已有未消费的 pong，丢弃
-	}
+	cm.lastPong.Store(time.Now().UnixNano())
 }
 
 // addAck 注册应答等待者（必须在发送请求之前调用，避免应答先于注册到达）
@@ -318,51 +341,52 @@ func ListenClientConn() {
 	}
 }
 
-// CheckClientAlive 每 2 秒给所有客户端发一次 ping。
-// 分两阶段：先在持锁期间只做发送（微秒级），再在不持锁的情况下统一等 pong。
-// 旧实现持着 ckmu 发 ping、读 pong（最长 6s），同一时间段内的 new-conn-request
-// 和子连接注册全被堵住；读取超时也不再依赖 SetReadDeadline（那种截止时间会残留
-// 在这条连接上，影响后续读取）。
+// CheckClientAlive 每 pingInterval 给所有客户端发一次 ping，并按"最后一次 pong 的时间"判活。
+//
+// 这里刻意不做阻塞等待：每个客户端一个 goroutine 发 ping（写操作本身有 mainWriteTimeout），
+// 判死只看 lastPong 的时间戳。旧实现是"发 ping + 逐个等 pong，每个最多 15s"，
+// 一旦有 N 个卡死的客户端，后面健康客户端的心跳间隔就会被拖成 N×15s——
+// 客户端侧的 30s 读空闲超时就会把健康隧道也误判掉（假死修复的副作用）。
 func CheckClientAlive() {
 	defer utils.RecoverAndLog()
 	ping := utils.SerilizeData(common.ServerCmd{Type: "ping"})
 	for {
 		time.Sleep(pingInterval)
+		heartbeatOnce(ping)
+	}
+}
 
-		ccmMu.RLock()
-		ccms := make([]*clientConnManager, 0, len(CCMList))
-		for _, ccm := range CCMList {
-			ccms = append(ccms, ccm)
+// heartbeatOnce 跑一轮心跳：先按 lastPong 判死，再给活着的客户端并发发 ping。
+func heartbeatOnce(ping []byte) {
+	ccmMu.RLock()
+	ccms := make([]*clientConnManager, 0, len(CCMList))
+	for _, ccm := range CCMList {
+		ccms = append(ccms, ccm)
+	}
+	ccmMu.RUnlock()
+
+	for _, ccm := range ccms {
+		if ccm.isClosed() {
+			continue
 		}
-		ccmMu.RUnlock()
-
-		// 阶段一：只发 ping，锁只覆盖写入
-		pinged := make([]*clientConnManager, 0, len(ccms))
-		for _, ccm := range ccms {
+		// 超过 pongTimeout 没收到过 pong：链路已经不响应了
+		if time.Since(ccm.lastPongTime()) > pongTimeout {
+			ccm.cleanup("ping timeout")
+			continue
+		}
+		go func(ccm *clientConnManager) {
+			defer utils.RecoverAndLog()
 			ccm.ckmu.Lock()
 			if ccm.closed {
 				ccm.ckmu.Unlock()
-				continue
+				return
 			}
-			ccm.drainPong()
-			err := common.SendCmd(ccm.ClientConn, ping)
+			err := ccm.sendOnMainConn(ping)
 			ccm.ckmu.Unlock()
 			if err != nil {
 				ccm.cleanup("ping send failed: " + err.Error())
-				continue
 			}
-			pinged = append(pinged, ccm)
-		}
-
-		// 阶段二：等 pong，不持任何锁；pong 由 readLoop 分派
-		for _, ccm := range pinged {
-			select {
-			case <-ccm.pongWait:
-			case <-ccm.done: // readLoop 已判定断开并清理
-			case <-time.After(pongTimeout):
-				ccm.cleanup("ping timeout")
-			}
-		}
+		}(ccm)
 	}
 }
 
@@ -488,6 +512,7 @@ func dealCmdFromClient(clientConn net.Conn) {
 
 		handedOff = true
 		// 主连接的读取统一交给 readLoop：pong 与 new-conn-request 应答都由它分派
+		ccm.lastPong.Store(time.Now().UnixNano()) // 注册时刻重新起算，避免握手慢的客户端被立刻判死
 		go ccm.readLoop()
 	case "sub":
 		_ = common.SendCmd(clientConn, []byte("ok")) // sub 连接是新连接，无并发竞争
@@ -508,8 +533,12 @@ func dealCmdFromClient(clientConn net.Conn) {
 				// 通过主连接通知客户端：子连接已就绪，可以开始转发
 				// （主连接与心跳共享 ckmu 锁，保证命令收发互斥）
 				ccm.ckmu.Lock()
-				_ = common.SendCmd(ccm.ClientConn, utils.SerilizeData(common.ServerCmd{Type: "sub-conn-ready", Data: hello.ConnId}))
+				serr := ccm.sendOnMainConn(utils.SerilizeData(common.ServerCmd{Type: "sub-conn-ready", Data: hello.ConnId}))
 				ccm.ckmu.Unlock()
+				if serr != nil {
+					// 写不出去说明主连接已经不通，直接清理触发重连（ckmu 已释放，cleanup 里还会再拿）
+					ccm.cleanup("send sub-conn-ready failed: " + serr.Error())
+				}
 			} else {
 				utils.PrintDataAsJson(fmt.Sprintf("client %s sub conn id:%d duplicate", hello.Client.Name, hello.ConnId))
 			}

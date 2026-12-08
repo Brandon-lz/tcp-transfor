@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -21,6 +22,23 @@ const (
 	// 连接（比如它那边的等待超时了），本地连接和子连接不能一直挂着。
 	subConnReadyTimeout = 10 * time.Second
 )
+
+// 主连接的空闲/写入超时。做成变量是为了测试里能改小。
+var (
+	// mainReadTimeout：server 每 2s 发一个 ping。主连接上超过这个时间一个字节都没收到，
+	// 说明链路已被中间设备静默丢弃（NAT/conntrack 过期、黑洞路由）：本地 socket 既不会
+	// EOF 也不会报错，读会永远卡住。这种情况下客户端既不回 ping 也不重连，整条隧道
+	// 就"假死"到人工重启（线上出现过：服务端 14:07 判 ping timeout 清理端口，
+	// 客户端日志从 14:06 起再无一行，两天没人发现站点 502）。
+	// 30s ≈ 连续丢 15 个 ping，足以区分"链路死了"和"偶尔卡一下"。
+	mainReadTimeout = 30 * time.Second
+
+	// mainWriteTimeout：主连接的写上限。往已经不通的 socket 写会一直堵在内核发送队列，
+	// 而这条连接的写锁被 ping 应答共用——一次卡住的写就能让整个读命令循环停在 send 上，
+	// 表现同样是"不响应 ping 也不重连"。
+	mainWriteTimeout = 5 * time.Second
+)
+
 
 // dialLocalPort 拨通"映射到本机"的目标端口。抽成变量是为了测试里能替换成慢拨号，
 // 用来验证读命令循环不会被新建连接的处理过程堵住。
@@ -78,15 +96,41 @@ func (h *serverCmdHandler) remove(connId int) {
 // mainConnSender 串行化主连接上的写入。
 // 读命令循环（回 pong）和新建连接的处理（回 ack）现在来自不同 goroutine，
 // 共用同一条连接写就必须互斥，否则两条命令的字节会在连接上交错、互相污染。
+// 每次写都带写超时：链路被静默丢弃时裸写会一直堵在内核发送队列里，
+// 把持有这把锁的 ping 应答一起拖死。
 type mainConnSender struct {
-	mu   sync.Mutex
-	conn net.Conn
+	mu     sync.Mutex
+	conn   net.Conn
+	closed bool
 }
 
 func (s *mainConnSender) send(b []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return common.SendCmd(s.conn, b)
+	if s.closed {
+		return fmt.Errorf("main conn already closed")
+	}
+	if err := s.conn.SetWriteDeadline(time.Now().Add(mainWriteTimeout)); err != nil {
+		return err
+	}
+	err := common.SendCmd(s.conn, b)
+	_ = s.conn.SetWriteDeadline(time.Time{})
+	if err != nil {
+		// 写不出去说明链路已经不通：直接关连接，让读循环立刻退出、触发重连，
+		// 而不是在这里无限等一个永远不会成功的写
+		s.closed = true
+		_ = s.conn.Close()
+	}
+	return err
+}
+
+// isTimeoutErr 判断错误是不是本地 deadline 触发的超时
+func isTimeoutErr(err error) bool {
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return ne.Timeout()
+	}
+	return false
 }
 
 // ListenServerCmd 主循环：读取 server 下发的命令并处理（阻塞直到断开）
@@ -101,9 +145,22 @@ func ListenServerCmd(conn net.Conn, lr *common.LineReader) {
 	h := newServerCmdHandler()
 
 	for {
+		// 每次读之前都设一个 deadline：server 每 2s 会发 ping，超过 mainReadTimeout
+		// 一个字节都没收到就说明链路已经死了（黑洞/NAT 过期），本地 socket 不会报错，
+		// 只能靠这个 deadline 把读摘出来，再关连接触发重连。
+		if err := conn.SetReadDeadline(time.Now().Add(mainReadTimeout)); err != nil {
+			log.Printf("Failed to set read deadline: %v\n", err)
+			return
+		}
 		msgdata, err := serverConn.RecvLine()
 		if err != nil {
-			log.Printf("Failed to communicate with server: %v\n", utils.WrapErrorLocation(err))
+			if isTimeoutErr(err) {
+				log.Printf("主连接 %s 内没有收到 server 的任何数据（ping 全丢），判定链路已死，断开重连\n", mainReadTimeout)
+			} else {
+				log.Printf("Failed to communicate with server: %v\n", utils.WrapErrorLocation(err))
+			}
+			// 关闭连接：可能还有 goroutine 卡在这条连接的写上，一起唤醒
+			_ = conn.Close()
 			return
 		}
 

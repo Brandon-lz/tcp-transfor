@@ -2,14 +2,26 @@ package translocaltcp
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"net"
+	"time"
 
 	"github.com/Brandon-lz/tcp-transfor/client/config"
 	"github.com/Brandon-lz/tcp-transfor/client/trans_local_tcp/core"
 	"github.com/Brandon-lz/tcp-transfor/common"
 	"github.com/Brandon-lz/tcp-transfor/utils"
 )
+
+// helloReadTimeout 等 hello 应答的上限。server 不回应时不能无限等：
+// 握手卡住的进程既不重连也不会报错，和"假死"一个后果。
+const helloReadTimeout = 15 * time.Second
+
+// isTimeout 判断错误是不是本地 deadline 触发的超时
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
 
 func CommunicateToServer() {
 	defer utils.RecoverAndLog(func(err error) {
@@ -61,11 +73,16 @@ func sayMainHelloToServer(serverConn net.Conn, lr *common.LineReader) error {
 	}
 
 	log.Println("Sent hello message to server")
-	// 接收数据
+	// 接收数据（握手阶段同样要有 deadline，否则 server 不回应就永远卡在这里）
+	_ = serverConn.SetReadDeadline(time.Now().Add(helloReadTimeout))
 	msgdata, err := lr.ReadOne()
 	if err != nil {
+		if isTimeout(err) {
+			return utils.WrapErrorLocation(err, fmt.Sprintf("等待 hello 应答超时(%s)", helloReadTimeout))
+		}
 		return utils.WrapErrorLocation(err)
 	}
+	_ = serverConn.SetReadDeadline(time.Time{})
 
 	var helloRecv common.HelloRecv
 	_, err = utils.DeSerializeData(msgdata, &helloRecv)
