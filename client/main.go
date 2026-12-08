@@ -4,35 +4,42 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"time"
+
+	_ "net/http/pprof" // 通过 init 注册到 DefaultServeMux
 
 	"github.com/Brandon-lz/tcp-transfor/client/config"
 	translocaltcp "github.com/Brandon-lz/tcp-transfor/client/trans_local_tcp"
 	"github.com/Brandon-lz/tcp-transfor/common"
 	"github.com/Brandon-lz/tcp-transfor/utils"
-
-	"net/http"
-	_ "net/http/pprof"
 )
 
-func main() {
+// startPprof 启动 pprof 调试端点（失败不影响主流程）
+func startPprof(addr string) {
 	go func() {
-		log.Println(http.ListenAndServe("localhost:6060", nil))
+		log.Printf("pprof listening on %s", addr)
+		if err := http.ListenAndServe(addr, nil); err != nil {
+			log.Printf("pprof server stopped: %v", err)
+		}
 	}()
+}
+
+func main() {
+	startPprof("localhost:6061")
 	log.Println("client start")
 	initLog()
-	// defer .Close()
 	defer utils.RecoverAndLog()
 
-	config.LoadConfig()
+	if err := config.LoadConfig(); err != nil {
+		log.Fatalf("load client config failed: %v", err)
+	}
 	fmt.Println("config loaded")
 
-	// Set debug logging from config
+	// 性能开关：debug_logging 默认关闭（来自 main 分支的 performance 优化，cfg 缺省即 false）
 	common.SetDebugLogging(config.Config.Performance.DebugLogging)
-	log.Printf("Debug logging enabled: %v", config.Config.Performance.DebugLogging)
 
-	utils.AESInit()
 	for {
 		translocaltcp.CommunicateToServer() // block, until fail
 		time.Sleep(time.Second * 2)

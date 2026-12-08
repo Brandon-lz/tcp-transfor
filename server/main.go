@@ -3,30 +3,44 @@ package main
 import (
 	"io"
 	"log"
+	"net/http"
 	"os"
 
-	"github.com/Brandon-lz/tcp-transfor/common"
+	_ "net/http/pprof" // 通过 init 注册到 DefaultServeMux
+
 	"github.com/Brandon-lz/tcp-transfor/server/config"
 	toclient "github.com/Brandon-lz/tcp-transfor/server/to_client"
 	"github.com/Brandon-lz/tcp-transfor/utils"
-
-	"net/http"
-	_ "net/http/pprof"
 )
 
-func main() {
+// startPprof 启动 pprof 调试端点（失败不影响主流程）
+func startPprof(addr string) {
 	go func() {
-		log.Println(http.ListenAndServe(":6060", nil))
+		log.Printf("pprof listening on %s", addr)
+		if err := http.ListenAndServe(addr, nil); err != nil {
+			log.Printf("pprof server stopped: %v", err)
+		}
 	}()
+}
+
+func main() {
+	// 子命令：只查询运行中实例的状态，不启动服务
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "clients", "list", "ls":
+			os.Exit(runClientsCmd(os.Args[2:]))
+		case "kick":
+			os.Exit(runKickCmd(os.Args[2:]))
+		case "unban":
+			os.Exit(runUnbanCmd(os.Args[2:]))
+		}
+	}
+
+	startPprof(":6060")
 	defer initLog().Close()
 	defer utils.RecoverAndLog()
 	config.LoadConfig()
-
-	// Set debug logging from config
-	common.SetDebugLogging(config.Config.DebugLogging)
-	log.Printf("Debug logging enabled: %v", config.Config.DebugLogging)
-
-	utils.AESInit()
+	startStatusAPI()
 	go toclient.CheckClientAlive()
 	toclient.ListenClientConn()
 }

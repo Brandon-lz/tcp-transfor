@@ -6,11 +6,13 @@ host = "43.136.233.75:38100"
 [client]
 name = "pc-home"            # 全局唯一的客户端名称
 
+# local-host 留空表示本机 127.0.0.1，可配置为本机能访问的内网地址
 [[map]]
-#local-host = "192.168.2.61"
-local-port = 8501
-server-port = 38501
+# local-host = "10.0.0.5"
+local-port = 9090
+server-port = 9091
 
-
-[performance]
-debug_logging = false  # Set to true to enable debug logging (impacts performance)
+# 示例：把本机 SSH(22) 转发到 30022
+# [[map]]
+# local-port = 22
+# server-port = 30022

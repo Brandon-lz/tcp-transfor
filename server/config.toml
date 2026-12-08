@@ -2,5 +2,5 @@ port = 38080
 
 timeout = 60    # 单次连接超时时间 s
 
-# Performance settings
-debug_logging = false  # Set to true to enable debug logging (impacts performance)
+# 只读状态接口（只监听 127.0.0.1），`server clients` 子命令用它取在线客户端列表
+ui-port = 38081

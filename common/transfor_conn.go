@@ -1,169 +1,96 @@
 package common
 
 import (
+	"fmt"
 	"io"
-	"log"
 	"net"
+	"time"
 
 	"github.com/Brandon-lz/tcp-transfor/utils"
 )
 
-// 1-> 4   3->2
+const forwardTimeout = 8 * time.Hour
 
+type connOption func(net.Conn)
+
+// nodelayer 由 *net.TCPConn 实现。这里用接口断言而不是 *net.TCPConn 断言：
+// 一旦某个连接被包装成自定义 net.Conn 类型，*net.TCPConn 断言会静默失败，
+// Nagle 设置就被无声跳过（旧版 ConnLocked 就踩过这个坑）。
+// 注：Go 的 net 包对 TCP 连接默认就设了 TCP_NODELAY=1，这里只是把意图写明。
+type nodelayer interface{ SetNoDelay(bool) error }
+
+func noDelay(c net.Conn) {
+	if nd, ok := c.(nodelayer); ok {
+		// 转发小数据包时关闭 Nagle，避免小包被攒批延迟
+		_ = nd.SetNoDelay(true)
+	}
+}
+
+// TransForConnDataServer 服务端：user conn <-> client sub conn 双向转发
 func TransForConnDataServer(user2serverConn net.Conn, server2clientConn net.Conn) {
 	defer utils.RecoverAndLog()
 	defer user2serverConn.Close()
 	defer server2clientConn.Close()
+	noDelay(user2serverConn)
+	noDelay(server2clientConn)
 
-	// Apply TCP optimizations
-	OptimizeTCPConn(user2serverConn)
-
-	server2clientConnSocket := NewConnSocket(server2clientConn)
-
-	// user -> server goroutine
+	// user -> server
 	go func() {
 		defer utils.RecoverAndLog()
 		defer user2serverConn.Close()
 		defer server2clientConn.Close()
 
-		// Get buffer from pool
-		readBuffPtr := GetReadBuffer()
-		defer PutReadBuffer(readBuffPtr)
-		readBuff := *readBuffPtr
-
-		for {
-			if EnableDebugLogging {
-				utils.PrintDataAsJson("1------------1-")
-			}
-			n, err := user2serverConn.Read(readBuff) // receive from user
-			if err != nil {
-				if err == io.EOF {
-					return
-				}
-				log.Println("receive data from user error, close conn", err.Error(), utils.GetCodeLine(1))
-				break
-			}
-			if EnableDebugLogging {
-				utils.PrintDataAsJson(string(readBuff[:n]))
-				utils.PrintDataAsJson("1------------2-")
-			}
-			if n == 0 {
-				if CheckConnIsClosed(user2serverConn) {
-					log.Println("receive empty data from user, close conn", utils.GetCodeLine(1))
-					break
-				}
-				continue
-			}
-
-			_, err = server2clientConnSocket.SendLine(readBuff[:n]) // send to client
-			if err != nil {
-				log.Println("failed to write data to server:", err)
-				return
-			}
+		utils.PrintDataAsJson("1------------1-")
+		n, err := timedCopy(server2clientConn, user2serverConn, forwardTimeout)
+		if err != nil {
+			utils.PrintDataAsJson(fmt.Sprintf("1Copy error: %v, bytes copied: %d", err, n))
 		}
 	}()
 
-	// server -> user (main goroutine)
-	// Removed unnecessary outer loop
-	for {
-		if EnableDebugLogging {
-			utils.PrintDataAsJson("2------------1-")
-		}
-		data, err := server2clientConnSocket.RecvLine()
-		if err != nil {
-			if err == io.EOF {
-				return
-			}
-			log.Println("receive data from client error, close conn", err, utils.GetCodeLine(1))
-			return
-		}
-		if EnableDebugLogging {
-			utils.PrintDataAsJson(string(data))
-			utils.PrintDataAsJson("2------------2-")
-		}
-
-		_, err = user2serverConn.Write(data)
-		if err != nil {
-			log.Println("failed to write data to user:", err)
-			return
-		}
+	// server -> user
+	utils.PrintDataAsJson("2------------1-")
+	n, err := timedCopy(user2serverConn, server2clientConn, forwardTimeout)
+	if err != nil {
+		utils.PrintDataAsJson(fmt.Sprintf("2Copy error: %v, bytes copied: %d", err, n))
 	}
 }
 
+// TransForConnDataClient 客户端：local conn <-> server sub conn 双向转发
 func TransForConnDataClient(local2clientConn net.Conn, client2serverConn net.Conn) {
 	defer utils.RecoverAndLog()
 	defer local2clientConn.Close()
 	defer client2serverConn.Close()
+	noDelay(local2clientConn)
+	noDelay(client2serverConn)
 
-	// Apply TCP optimizations
-	OptimizeTCPConn(local2clientConn)
-
-	client2serverConnSocket := NewConnSocket(client2serverConn)
-
-	// local -> server goroutine
+	// local -> server
 	go func() {
 		defer utils.RecoverAndLog()
 		defer local2clientConn.Close()
 		defer client2serverConn.Close()
 
-		// Get buffer from pool
-		readBuffPtr := GetReadBuffer()
-		defer PutReadBuffer(readBuffPtr)
-		readBuff := *readBuffPtr
-
-		for {
-			if EnableDebugLogging {
-				utils.PrintDataAsJson("3------------1-")
-			}
-			n, err := local2clientConn.Read(readBuff)
-			if err != nil {
-				if err == io.EOF {
-					return
-				}
-				log.Println("receive data from local error, close conn", err, utils.GetCodeLine(1))
-				return
-			}
-			if EnableDebugLogging {
-				utils.PrintDataAsJson(string(readBuff[:n]))
-				utils.PrintDataAsJson("3------------2-")
-			}
-			if n == 0 {
-				if EnableDebugLogging {
-					utils.PrintDataAsJson("receive empty data from local, close conn")
-				}
-				continue
-			}
-
-			_, err = client2serverConnSocket.SendLine(readBuff[:n]) // send to server
-			if err != nil {
-				log.Println("failed to write data to server:", err)
-				return
-			}
+		utils.PrintDataAsJson("3------------1-")
+		n, err := timedCopy(client2serverConn, local2clientConn, forwardTimeout)
+		if err != nil {
+			utils.PrintDataAsJson(fmt.Sprintf("3Copy error: %v, bytes copied: %d", err, n))
 		}
 	}()
 
-	// server -> local (main goroutine)
-	for {
-		if EnableDebugLogging {
-			utils.PrintDataAsJson("4------------1-")
-		}
-		data, err := client2serverConnSocket.RecvLine()
-		if err != nil {
-			if err == io.EOF {
-				return
-			}
-			log.Println("receive data from server error, close conn", err, utils.GetCodeLine(1))
-			return
-		}
-		if EnableDebugLogging {
-			utils.PrintDataAsJson(string(data))
-			utils.PrintDataAsJson("4------------2-")
-		}
-
-		_, err = local2clientConn.Write(data)
-		if err != nil {
-			log.Println("failed to write data to local:", err)
-			return
-		}
+	// server -> local
+	utils.PrintDataAsJson("4------------1-")
+	n, err := timedCopy(local2clientConn, client2serverConn, forwardTimeout)
+	if err != nil {
+		utils.PrintDataAsJson(fmt.Sprintf("4Copy error: %v, bytes copied: %d", err, n))
 	}
+}
+
+// timedCopy 带闲置超时的双向数据搬运，超时的同时关闭另一方向（任一方向闲置超时视为整条通道结束）
+func timedCopy(dst, src net.Conn, idleTimeout time.Duration) (int64, error) {
+	src.SetReadDeadline(time.Now().Add(idleTimeout))
+	dst.SetWriteDeadline(time.Now().Add(idleTimeout))
+	n, err := io.Copy(dst, src)
+	// 一端结束后关闭双端，避免另一端 goroutine 卡住
+	dst.Close()
+	src.Close()
+	return n, err
 }

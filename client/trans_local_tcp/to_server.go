@@ -1,18 +1,27 @@
 package translocaltcp
 
 import (
-	// "fmt"
 	"errors"
+	"fmt"
 	"log"
 	"net"
-
-	// "os"
+	"time"
 
 	"github.com/Brandon-lz/tcp-transfor/client/config"
 	"github.com/Brandon-lz/tcp-transfor/client/trans_local_tcp/core"
 	"github.com/Brandon-lz/tcp-transfor/common"
 	"github.com/Brandon-lz/tcp-transfor/utils"
 )
+
+// helloReadTimeout 等 hello 应答的上限。server 不回应时不能无限等：
+// 握手卡住的进程既不重连也不会报错，和"假死"一个后果。
+const helloReadTimeout = 15 * time.Second
+
+// isTimeout 判断错误是不是本地 deadline 触发的超时
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
 
 func CommunicateToServer() {
 	defer utils.RecoverAndLog(func(err error) {
@@ -25,7 +34,11 @@ func CommunicateToServer() {
 	}
 	defer serverConn.Close()
 
-	err = sayMainHelloToServer(serverConn) // establish connection with server
+	// 主连接整个生命周期复用同一个 LineReader，
+	// 避免握手和命令循环之间因各自新建 bufio 导致预读字节丢失
+	lr := common.NewLineReader(serverConn)
+
+	err = sayMainHelloToServer(serverConn, lr) // establish connection with server
 	if err != nil {
 		log.Printf("Failed to say hello to server: %v\n", utils.WrapErrorLocation(err))
 		return
@@ -33,51 +46,43 @@ func CommunicateToServer() {
 	log.Println("success establish connection with server")
 
 	// go core.KeepAlive(serverConn)
-	core.ListenServerCmd(serverConn) //block
-
+	core.ListenServerCmd(serverConn, lr) //block
 }
 
-// type HelloMessage struct {
-// 	Type   string `json:"type"`                // main or sub
-// 	Client struct {
-// 		Name string `json:"name"`
-// 	} `json:"client"`
-// 	Map []struct {
-// 		LocalPort  int `json:"local-port"`
-// 		ServerPort int `json:"server-port"`
-// 	} `json:"map"`
-// }
-
-// type HelloRecv struct {
-// 	Code int    `json:"code"`
-// 	Msg  string `json:"msg"`
-// }
-
-func sayMainHelloToServer(serverConn net.Conn) error {
+func sayMainHelloToServer(serverConn net.Conn, lr *common.LineReader) error {
 	defer utils.RecoverAndLog(func(err error) {
 		log.Printf("Error occurred in CommunicateToServer: %v\n", utils.WrapErrorLocation(err))
 	})
 	var hello = common.HelloMessage{Type: "main"}
-
-	_, err := utils.DeSerializeData(config.Config, &hello)
-	if err != nil {
-		return utils.WrapErrorLocation(err)
+	hello.Client.Name = config.Config.Client.Name
+	for i := range config.Config.Map {
+		hello.Map = append(hello.Map, struct {
+			LocalHost string `json:"local-host"`
+			LocalPort  int    `json:"local-port"`
+			ServerPort int    `json:"server-port"`
+		}{
+			LocalHost: config.Config.Map[i].LocalHost,
+			LocalPort:  config.Config.Map[i].LocalPort,
+			ServerPort: config.Config.Map[i].ServerPort,
+		})
 	}
+
 	// 发送数据
-	// _, err = serverConn.Write(utils.SerilizeData(hello))
-	err = common.SendCmd(serverConn, utils.SerilizeData(hello))
-	if err != nil {
+	if err := common.SendCmd(serverConn, utils.SerilizeData(hello)); err != nil {
 		return utils.WrapErrorLocation(err)
 	}
 
 	log.Println("Sent hello message to server")
-	// 接收数据
-
-	// msgdata, err := common.ReadConn(serverConn)
-	msgdata,err := common.ReadCmd(serverConn)
+	// 接收数据（握手阶段同样要有 deadline，否则 server 不回应就永远卡在这里）
+	_ = serverConn.SetReadDeadline(time.Now().Add(helloReadTimeout))
+	msgdata, err := lr.ReadOne()
 	if err != nil {
+		if isTimeout(err) {
+			return utils.WrapErrorLocation(err, fmt.Sprintf("等待 hello 应答超时(%s)", helloReadTimeout))
+		}
 		return utils.WrapErrorLocation(err)
 	}
+	_ = serverConn.SetReadDeadline(time.Time{})
 
 	var helloRecv common.HelloRecv
 	_, err = utils.DeSerializeData(msgdata, &helloRecv)
@@ -87,8 +92,6 @@ func sayMainHelloToServer(serverConn net.Conn) error {
 
 	log.Printf("Received message from server: %s\n", msgdata)
 	if helloRecv.Code != 200 {
-		// log.Printf("Failed to init with server\n")
-		// os.Exit(1)
 		return utils.WrapErrorLocation(errors.New(helloRecv.Msg))
 	}
 	return nil
